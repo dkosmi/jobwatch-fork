@@ -746,7 +746,7 @@ INCOMPLETE_ROWS = pytest.mark.parametrize(
 def test_match_behind_an_incomplete_row_is_recovered_on_retry(monkeypatch, incomplete_row):
     coverage, requests, _ = _discover_terms(
         monkeypatch,
-        lambda term, offset, attempt: {"total": 2, "jobPostings": [*_jobs(1), incomplete_row if attempt == 1 else MATCH]},
+        lambda term, offset, attempt: {"total": 2, "jobPostings": [*_jobs(1), incomplete_row if attempt == 1 else MATCH | {"locationsText": "Berlin"}]},
         ["security engineer"],
     )
 
@@ -771,6 +771,19 @@ def test_lasting_incomplete_row_does_not_advance_last_checked(monkeypatch, incom
     assert _titles(coverage) == (["Security Engineer, Platform"] if has_match else [])
     assert coverage.status == ("partial" if has_match else "failed")
     assert not _advances_last_checked(coverage)
+
+
+def test_incomplete_row_that_says_more_than_a_similar_job_keeps_its_match(monkeypatch):
+    # Two openings share a title and location; only the one without a path matches, through its bullet fields.
+    listed = {"title": "Engineer", "externalPath": "/job/1", "locationsText": "Berlin"}
+    without_path = {"title": "Engineer", "locationsText": "Berlin", "bulletFields": ["Security Engineer"]}
+
+    coverage, _, _ = _discover_terms(
+        monkeypatch, lambda term, offset, attempt: {"total": 2, "jobPostings": [listed, without_path]}, ["security engineer"]
+    )
+
+    assert _titles(coverage) == ["Engineer"]
+    assert coverage.status == "partial"
 
 
 @pytest.mark.parametrize("searches_are_complete", [True, False])
@@ -815,6 +828,56 @@ def test_lasting_bad_row_on_the_first_page_does_not_hide_later_pages(monkeypatch
     assert [offset for _, offset in requests][:4] == [0, 0, 20, 40]
     assert _titles(coverage) == ["Security Engineer, Platform"]
     assert coverage.enumerated_jobs == 59
+    assert coverage.status == "partial"
+
+
+@pytest.mark.parametrize("bad_row", [None, {}], ids=["null", "empty"])
+@pytest.mark.parametrize("offset_with_bad_row", [0, 20], ids=["first_page", "last_page"])
+def test_page_that_comes_back_empty_after_a_bad_row_is_not_read(monkeypatch, bad_row, offset_with_bad_row):
+    # Without a total, an empty page usually means the end of the list.
+    pages = {0: _jobs(*range(20)), 20: _jobs(20, 21)}
+    pages[offset_with_bad_row][-1] = bad_row
+
+    def answer(term, offset, attempt):
+        return {"jobPostings": [] if offset == offset_with_bad_row and attempt == 2 else pages[offset]}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert coverage.status == "partial"
+    assert coverage.limitations == ["Errored terms: security engineer (page came back empty on retry)"]
+    assert not _advances_last_checked(coverage)
+
+
+@pytest.mark.parametrize("total", [60, 0], ids=["total", "no_total"])
+@pytest.mark.parametrize("retry", ["empty", "refused", "no_job_list"])
+def test_failed_retry_of_a_first_page_with_a_bad_row_does_not_hide_later_pages(monkeypatch, retry, total):
+    jobs = [*_jobs(*range(59)), MATCH]
+    jobs[3] = None
+
+    def answer(term, offset, attempt):
+        if offset or attempt == 1:
+            return {"total": 0 if offset else total, "jobPostings": jobs[offset : offset + 20]}
+        if retry == "refused":
+            raise _refusal()
+        return {"jobPostings": []} if retry == "empty" else {"error": "x"}
+
+    coverage, _, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert _titles(coverage) == ["Security Engineer, Platform"]
+    assert coverage.enumerated_jobs == 59
+    assert coverage.status == "partial"
+
+
+def test_host_that_ignores_the_offset_and_sends_bad_rows_once_is_not_paged_to_the_end(monkeypatch):
+    jobs = _jobs(*range(20))
+
+    def answer(term, offset, attempt):
+        # The empty page only ends the test if paging does not end by itself.
+        return {"jobPostings": [] if offset >= 2000 else [None, *jobs[1:]] if attempt == 1 else jobs}
+
+    coverage, requests, _ = _discover_terms(monkeypatch, answer, ["security engineer"])
+
+    assert [offset for _, offset in requests] == [0, 0, 20, 20]
     assert coverage.status == "partial"
 
 

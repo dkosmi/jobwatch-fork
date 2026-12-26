@@ -241,6 +241,7 @@ class WorkdayListing:
     pending: list[int] = field(default_factory=lambda: [0])
     failed: list[int] = field(default_factory=list)
     retried: set[int] = field(default_factory=set)
+    rejected: dict[int, tuple[int, bool]] = field(default_factory=dict)
     unusable_in_a_row: int = 0
     ids: set[str] = field(default_factory=set)
     page_signatures: set[str] = field(default_factory=set)
@@ -317,7 +318,7 @@ class WorkdayBoardScan:
         before = None
         while True:
             self.retry_failed(listing)
-            progress = (listing.valid_responses, len(self.postings))
+            progress = (listing.pages, len(self.postings))
             if self.stopped or not listing.pending or progress == before:
                 return
             before = progress
@@ -331,6 +332,9 @@ class WorkdayBoardScan:
             listing.failed.remove(offset)
             listing.retried.add(offset)
             self._request_page(listing, offset)
+            if offset in listing.failed and offset in listing.rejected:
+                # The page stays failed, but the jobs it did show must not hide the pages after it.
+                listing.queue_pages_after(offset, *listing.rejected[offset])
 
     def _request_page(self, listing: WorkdayListing, offset: int) -> None:
         listing.requested = True
@@ -409,9 +413,7 @@ class WorkdayBoardScan:
             if has_new_jobs:
                 # The listing still brings jobs, so go on with its next pages.
                 listing.unusable_in_a_row = 0
-            if offset in listing.retried and total_is_valid:
-                # The page will not get better; it stays failed, but must not hide the pages after it.
-                listing.queue_pages_after(offset, reported_total or 0, full_page)
+            listing.rejected[offset] = (reported_total or 0 if total_is_valid else 0, full_page)
             return
         if not total_is_valid:
             listing.mark_unusable(offset, "malformed listing response")
@@ -420,6 +422,10 @@ class WorkdayBoardScan:
         total = listing.total or reported_total or 0
         if not postings and offset < total:
             listing.mark_unusable(offset, "empty page before the reported total")
+            return
+        if not postings and offset in listing.rejected:
+            # The rejected answer held jobs, so this is not the end of the list.
+            listing.mark_unusable(offset, "page came back empty on retry")
             return
         listing.valid_responses += 1
         listing.unusable_in_a_row = 0
@@ -506,15 +512,15 @@ def workday_listing_limitations(listings: list[WorkdayListing], stop_reason: str
 def merge_corrected_workday_rows(
     postings: dict[str, list[tuple[dict, str]]],
 ) -> dict[str, list[tuple[dict, str]]]:
-    """Use the complete row of a job for one that first came without its title or path, so it is reported once."""
+    """Drop a row without a path that a complete row repeats in full, and fill in a title another row of the job has."""
     complete = [row for row, _ in chain.from_iterable(postings.values()) if is_complete_workday_posting(row)]
     titles = {workday_text(row, "externalPath"): row["title"] for row in complete}
-    with_path = {(workday_text(row, "title"), workday_text(row, "locationsText")) for row in complete}
     merged: dict[str, list[tuple[dict, str]]] = {}
     for posting_id, rows in postings.items():
         for row, query in rows:
             if not workday_text(row, "externalPath"):
-                if (posting_id, workday_text(row, "locationsText")) in with_path:
+                known = {key: value for key, value in row.items() if value and key != "externalPath"}
+                if any(known.items() <= other.items() for other in complete):
                     continue
             elif not workday_text(row, "title"):
                 row = row | {"title": titles.get(posting_id)}
